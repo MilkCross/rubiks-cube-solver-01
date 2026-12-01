@@ -22,5 +22,5 @@ Run locally:
     MAKEFUN_INPUT_DIR=<dir with i001..i010/cube.txt> MAKEFUN_OUTPUT_DIR=out \
       node --experimental-strip-types main.ts
 
-On the kit's practice set this scores about 715k against the house
-baseline's about 565k, in roughly 8 seconds for all ten cubes.
+On the kit's practice set this scores 732,209 against the house
+baseline's 564,967, in roughly 8 seconds for all ten cubes.

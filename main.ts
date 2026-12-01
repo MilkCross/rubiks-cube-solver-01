@@ -4,12 +4,11 @@
 // Phase 1 searches the group G = <U,D,R,L,F,B> down to H = <U,D,R2,L2,F2,B2> (twist, flip, UD-slice coordinates).
 // Phase 2 solves inside H (corner perm, UD-edge perm, slice perm). Instead of stopping at the first solution the
 // search keeps enumerating phase-1 solutions and keeps the shortest total, tightening the bound each time. It runs
-// on the cube and on its inverse (and its three whole-cube conjugations), each with a fixed NODE budget:
-// no clock is ever read, so the output is deterministic.
+// on the cube and its inverse in each of three orientations, using deterministic node limits.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const NODE_BUDGET = 500_000; // nodes per view per cube (work, not time)
+const NODE_BUDGET = 500_000; // recursive visits per view per cube
 
 // ---------------------------------------------------------------- cubie model
 const FACES = 'URFDLB';
@@ -61,7 +60,8 @@ for (let f = 0; f < 6; f++) {
 }
 
 function fromFacelets(s) {
-  if (s.length !== 54) return null;
+  if (!/^[URFDLB]{54}$/.test(s)) return null;
+  for (let f = 0; f < 6; f++) if (s[f * 9 + 4] !== FACES[f]) return null;
   const cp = [], co = [], ep = [], eo = [];
   for (let i = 0; i < 8; i++) {
     const f = CORNER_FACELET[i].map((p) => s[p]);
@@ -83,7 +83,19 @@ function fromFacelets(s) {
     }
     if (!found) return null;
   }
+  if (new Set(cp).size !== 8 || new Set(ep).size !== 12) return null;
+  if (co.reduce((sum, value) => sum + value, 0) % 3 !== 0 ||
+      eo.reduce((sum, value) => sum + value, 0) % 2 !== 0) return null;
+  if (permutationParity(cp) !== permutationParity(ep)) return null;
   return { cp, co, ep, eo };
+}
+
+function permutationParity(perm) {
+  let parity = 0;
+  for (let i = 0; i < perm.length; i++) {
+    for (let j = i + 1; j < perm.length; j++) if (perm[i] > perm[j]) parity ^= 1;
+  }
+  return parity;
 }
 
 // ---------------------------------------------------------------- whole-cube rotation conjugation
@@ -121,7 +133,7 @@ function rotFacelets(rot) {
   const to = SC.map((s) => map.get(key(rot(s.p), rot(s.n))));
   return to;
 }
-// 120 degree rotation about the URF diagonal: (x,y,z) -> (z,x,y)  (U->R? check by face mapping below)
+// 120 degree rotation about the URF diagonal: U -> F -> R -> U.
 const ROT_URF = (v) => [v[2], v[0], v[1]];
 const ROT_URF_TO = rotFacelets(ROT_URF);
 function conjFacelets(s, to) {
@@ -167,11 +179,12 @@ const NT = 2187, NF = 2048, NS = 495, NP = 40320;
 const twMove = new Uint16Array(NT * 18), flMove = new Uint16Array(NF * 18), slMove = new Uint16Array(NS * 18);
 const P2M = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // phase-2 moves as 18-move indices
 const cpMove2 = new Uint16Array(NP * 10), udMove2 = new Uint16Array(NP * 10), spMove2 = new Uint8Array(24 * 10);
-let prTwSl, prFlSl, prCpSp, prUdSp;
-
-function bfs(size, nMoves, moveTables, fillStart) {
-  // generic two-coordinate BFS: index = a * nB + b ... implemented by caller via closures
-}
+// For each phase-1 projection, save the moves that decrease its distance
+// and the moves that leave it at the same distance or decrease it.
+const twistDescent = new Uint32Array(NT * NS), twistLevel = new Uint32Array(NT * NS);
+const flipDescent = new Uint32Array(NF * NS), flipLevel = new Uint32Array(NF * NS);
+const twistFlipDescent = new Uint32Array(NT * NF), twistFlipLevel = new Uint32Array(NT * NF);
+let prTwSl, prFlSl, prTwFl, prCpSp, prUdSp;
 
 function buildTables() {
   // twist
@@ -228,22 +241,33 @@ function buildTables() {
     }
   }
   // pruning tables (BFS with frontier queue)
-  const queue = new Int32Array(1100000);
-  function bfsTable(nA, nB, nm, mvA, mvB, strideA, strideB) {
+  const queue = new Int32Array(NT * NF);
+  function bfsTable(nA, nB, nm, mvA, mvB, strideA, strideB, descent = null, level = null) {
     // index = b * nA + a   (a = twist/flip/cp/ud, b = slice-ish)
     const size = nA * nB, t = new Uint8Array(size).fill(255);
     t[0] = 0; queue[0] = 0; let head = 0, tail = 1;
     while (head < tail) {
       const idx = queue[head++], a = idx % nA, b = (idx - a) / nA, d = t[idx] + 1;
+      let closer = 0, noFarther = 0;
       for (let m = 0; m < nm; m++) {
         const ni = mvB[b * strideB + m] * nA + mvA[a * strideA + m];
-        if (t[ni] === 255) { t[ni] = d; queue[tail++] = ni; }
+        const previous = t[ni];
+        if (previous === 255) { t[ni] = d; queue[tail++] = ni; }
+        if (descent !== null && previous < d) {
+          noFarther |= 1 << m;
+          if (previous < d - 1) closer |= 1 << m;
+        }
+      }
+      if (descent !== null) {
+        descent[idx] = closer;
+        level[idx] = noFarther;
       }
     }
     return t;
   }
-  prTwSl = bfsTable(NT, NS, 18, twMove, slMove, 18, 18);
-  prFlSl = bfsTable(NF, NS, 18, flMove, slMove, 18, 18);
+  prTwFl = bfsTable(NT, NF, 18, twMove, flMove, 18, 18, twistFlipDescent, twistFlipLevel);
+  prTwSl = bfsTable(NT, NS, 18, twMove, slMove, 18, 18, twistDescent, twistLevel);
+  prFlSl = bfsTable(NF, NS, 18, flMove, slMove, 18, 18, flipDescent, flipLevel);
   prCpSp = bfsTable(NP, 24, 10, cpMove2, spMove2, 10, 10);
   prUdSp = bfsTable(NP, 24, 10, udMove2, spMove2, 10, 10);
 }
@@ -258,35 +282,53 @@ let d1Cur = 0;
 const FACE_OF = new Int8Array(18); for (let m = 0; m < 18; m++) FACE_OF[m] = (m / 3) | 0;
 const ALLOW = [];
 for (let pf = -1; pf < 6; pf++) { const l = []; for (let m = 0; m < 18; m++) { const f = FACE_OF[m]; if (f !== pf && f + 3 !== pf) l.push(m); } ALLOW.push(Int8Array.from(l)); }
+const ALLOW_MASK = ALLOW.map((moves) => moves.reduce((mask, m) => mask | (1 << m), 0));
 const P2IDX = new Int8Array(18).fill(-1); P2M.forEach((m, k) => { P2IDX[m] = k; });
 const P2FACE = P2M.map((m) => (m / 3) | 0);
 
-let curCp = 0, curUd = 0, curSp = 0, p2Max = 0, p2Found = false, p2Len = 0;
+const P2ALLOW = ALLOW.map((moves) => Int8Array.from(
+  P2M.flatMap((m, k) => moves.includes(m) ? [k] : []),
+));
+let p2Len = 0;
 function search2(cp, ud, sp, depth, pf) {
   // depth = remaining
-  if (++nodes > nodeLimit) { aborted = true; return false; }
+  if (nodes === nodeLimit) { aborted = true; return false; }
+  nodes++;
   if (depth === 0) return cp === 0 && ud === 0 && sp === 0;
-  for (let k = 0; k < 10; k++) {
-    const f = P2FACE[k];
-    if (f === pf || f + 3 === pf) continue;
-    const ncp = cpMove2[cp * 10 + k], nsp = spMove2[sp * 10 + k], nud = udMove2[ud * 10 + k];
-    if (prCpSp[nsp * NP + ncp] > depth - 1 || prUdSp[nsp * NP + nud] > depth - 1) continue;
+  const moves = P2ALLOW[pf + 1], remaining = depth - 1;
+  const cornerBase = cp * 10, edgeBase = ud * 10, sliceBase = sp * 10;
+  for (let i = 0; i < moves.length; i++) {
+    const k = moves[i];
+    const nsp = spMove2[sliceBase + k], base = nsp * NP;
+    const ncp = cpMove2[cornerBase + k];
+    if (prCpSp[base + ncp] > remaining) continue;
+    const nud = udMove2[edgeBase + k];
+    if (prUdSp[base + nud] > remaining) continue;
     path2[p2Len - depth] = P2M[k];
-    if (search2(ncp, nud, nsp, depth - 1, f)) return true;
+    if (search2(ncp, nud, nsp, remaining, P2FACE[k])) return true;
     if (aborted) return false;
   }
   return false;
 }
 
+const cornerScratch = [new Uint8Array(8), new Uint8Array(8)];
+const edgeScratch = [new Uint8Array(12), new Uint8Array(12)];
 function phase2(maxD2) {
-  // replay phase-1 path on the cubie state
-  let st = S_cube;
-  for (let i = 0; i < d1Cur; i++) st = mul(st, MV[path1[i]]);
-  const cp = permIndex(st.cp, 0, 8);
-  const ep8 = st.ep;
-  const ud = permIndex(ep8, 0, 8);
-  const sp = permIndex([ep8[8] - 8, ep8[9] - 8, ep8[10] - 8, ep8[11] - 8], 0, 4);
-  const h = Math.max(prCpSp[sp * NP + cp], prUdSp[sp * NP + ud]);
+  // Phase 1 already proved that orientation is zero and the slice is in place.
+  let corners = S_cube.cp, edges = S_cube.ep;
+  for (let i = 0; i < d1Cur; i++) {
+    const move = MV[path1[i]];
+    const nextCorners = cornerScratch[i & 1], nextEdges = edgeScratch[i & 1];
+    for (let j = 0; j < 8; j++) nextCorners[j] = corners[move.cp[j]];
+    for (let j = 0; j < 12; j++) nextEdges[j] = edges[move.ep[j]];
+    corners = nextCorners;
+    edges = nextEdges;
+  }
+  const cp = permIndex(corners, 0, 8);
+  const ud = permIndex(edges, 0, 8);
+  const sp = permIndex(edges, 8, 4);
+  const base = sp * NP;
+  const h = Math.max(prCpSp[base + cp], prUdSp[base + ud]);
   const lastF = d1Cur > 0 ? FACE_OF[path1[d1Cur - 1]] : -1;
   for (let d2 = h; d2 <= maxD2; d2++) {
     p2Len = d2;
@@ -303,7 +345,8 @@ function phase2(maxD2) {
 }
 
 function search1(tw, fl, sl, depth, pf) {
-  if (++nodes > nodeLimit) { aborted = true; return; }
+  if (nodes === nodeLimit) { aborted = true; return; }
+  nodes++;
   if (depth === 0) {
     if (tw === 0 && fl === 0 && sl === 0) {
       const lm = d1Cur > 0 ? path1[d1Cur - 1] : -1;
@@ -314,27 +357,29 @@ function search1(tw, fl, sl, depth, pf) {
     }
     return;
   }
-  const twBase = tw * 18, slBase = sl * 18, flBase = fl * 18, nd = depth - 1;
-  const lst = ALLOW[pf + 1], n = lst.length;
-  if (nd === 0) {
-    for (let i = 0; i < n; i++) {
-      const m = lst[i];
-      if (slMove[slBase + m] !== 0 || twMove[twBase + m] !== 0 || flMove[flBase + m] !== 0) continue;
-      path1[d1Cur - 1] = m;
-      search1(0, 0, 0, 0, FACE_OF[m]);
-      if (aborted) return;
-    }
-    return;
-  }
-  const pos = d1Cur - depth;
-  for (let i = 0; i < n; i++) {
-    const m = lst[i];
-    const nsl = slMove[slBase + m], ntw = twMove[twBase + m];
-    if (prTwSl[nsl * NT + ntw] > nd) continue;
-    const nfl = flMove[flBase + m];
-    if (prFlSl[nsl * NF + nfl] > nd) continue;
+  // A move changes a projection's distance by at most one. With two or
+  // more moves of slack, every move fits that projection's remaining depth.
+  const twIndex = sl * NT + tw, flIndex = sl * NF + fl;
+  const twSlack = depth - prTwSl[twIndex], flSlack = depth - prFlSl[flIndex];
+  let moves = ALLOW_MASK[pf + 1];
+  if (twSlack === 0) moves &= twistDescent[twIndex];
+  else if (twSlack === 1) moves &= twistLevel[twIndex];
+  if (flSlack === 0) moves &= flipDescent[flIndex];
+  else if (flSlack === 1) moves &= flipLevel[flIndex];
+
+  if (moves === 0) return;
+  const twistFlipIndex = fl * NT + tw, twistFlipSlack = depth - prTwFl[twistFlipIndex];
+  if (twistFlipSlack === 0) moves &= twistFlipDescent[twistFlipIndex];
+  else if (twistFlipSlack === 1) moves &= twistFlipLevel[twistFlipIndex];
+
+  const twBase = tw * 18, slBase = sl * 18, flBase = fl * 18;
+  const remaining = depth - 1, pos = d1Cur - depth;
+  while (moves !== 0) {
+    const m = 31 - Math.clz32(moves & -moves);
+    moves &= moves - 1;
+    const nsl = slMove[slBase + m], ntw = twMove[twBase + m], nfl = flMove[flBase + m];
     path1[pos] = m;
-    search1(ntw, nfl, nsl, nd, FACE_OF[m]);
+    search1(ntw, nfl, nsl, remaining, FACE_OF[m]);
     if (aborted) return;
   }
 }
@@ -342,7 +387,8 @@ function search1(tw, fl, sl, depth, pf) {
 function solveView(cube, budget) {
   S_cube = cube; nodes = 0; nodeLimit = budget; aborted = false;
   const tw = twistOf(cube.co), fl = flipOf(cube.eo), sl = sliceIndex(cube.ep);
-  for (let d1 = 0; d1 < 20 && d1 < bestLen - 1; d1++) {
+  const lowerBound = Math.max(prTwSl[sl * NT + tw], prFlSl[sl * NF + fl], prTwFl[fl * NT + tw]);
+  for (let d1 = lowerBound; d1 < 20 && d1 < bestLen; d1++) {
     d1Cur = d1;
     search1(tw, fl, sl, d1, -1);
     if (aborted) break;
@@ -358,36 +404,32 @@ function isSolved(c) {
   return true;
 }
 
-function solveCube(str, budget) {
-  bestLen = 30; bestSol = null;
-  let final = null, finalLen = 99;
-  // views: rotation r in 0..2 (conjugate by URF rotation r times), inverse flag
-  const views = [];
-  let cur = str, faceMaps = [[0, 1, 2, 3, 4, 5]];
-  const strs = [str], fmaps = [[0, 1, 2, 3, 4, 5]];
-  for (let r = 1; r < 3; r++) {
-    const { str: ns, faceTo } = conjFacelets(strs[r - 1], ROT_URF_TO);
-    strs.push(ns);
-    fmaps.push(fmaps[r - 1].map((f) => faceTo[f]));
-  }
-  const NV = Number(process.env.MF_VIEWS ?? 6);
-  const order = [[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]];
-  for (let v = 0; v < NV; v++) {
-    const [r, iv] = order[v];
-    const cube0 = fromFacelets(strs[r]);
-    const cube = iv ? inv(cube0) : cube0;
-    bestSol = null;
-    const prevBest = bestLen;
-    solveView(cube, budget);
-    if (bestSol && bestLen < prevBest) {
-      // convert to original frame
-      let seq = bestSol.slice();
-      if (iv) seq = seq.reverse().map(invMove);
-      // moves are in the rotated frame: face f' of rotated cube corresponds to original face g where fmaps[r][g] = f'
-      const back = new Array(6);
-      for (let g = 0; g < 6; g++) back[fmaps[r][g]] = g;
-      seq = seq.map((m) => back[FACE_OF[m]] * 3 + (m % 3));
-      final = seq; finalLen = seq.length;
+function solveCube(str, original, budget) {
+  if (isSolved(original)) return [];
+  bestLen = 30;
+  let final = null;
+  let rotated = str;
+  let faceMap = [0, 1, 2, 3, 4, 5];
+  for (let r = 0; r < 3; r++) {
+    const cube = r === 0 ? original : fromFacelets(rotated);
+    const back = new Array(6);
+    for (let f = 0; f < 6; f++) back[faceMap[f]] = f;
+
+    for (const inverse of [false, true]) {
+      bestSol = null;
+      const prevBest = bestLen;
+      solveView(inverse ? inv(cube) : cube, budget);
+      if (bestSol === null) continue;
+
+      const seq = inverse ? bestSol.slice().reverse().map(invMove) : bestSol;
+      const candidate = seq.map((m) => back[FACE_OF[m]] * 3 + (m % 3));
+      if (isSolved(applySeq(original, candidate))) final = candidate;
+      else bestLen = prevBest;
+    }
+    if (r < 2) {
+      const { str: next, faceTo } = conjFacelets(rotated, ROT_URF_TO);
+      rotated = next;
+      faceMap = faceMap.map((f) => faceTo[f]);
     }
   }
   return final;
@@ -402,11 +444,9 @@ function main() {
   for (const id of ids) {
     const str = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(str);
-    let sol = cube ? solveCube(str, NODE_BUDGET) : null;
-    if (sol && !isSolved(applySeq(cube, sol))) sol = null;
+    const sol = cube ? solveCube(str, cube, NODE_BUDGET) : null;
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), (sol ?? []).map(moveName).join(' ') + '\n');
-    if (process.env.MF_DEBUG) console.error(id, sol ? sol.length : 'FAIL');
   }
 }
 main();
