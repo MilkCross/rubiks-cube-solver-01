@@ -1,31 +1,35 @@
-// Two-phase Rubik's Cube solver (Kociemba's algorithm), v3 optimization.
+// Two-phase Rubik's Cube solver (Kociemba's algorithm), v4 (Agy R1 candidate).
 // Plain JavaScript in a .ts file (Node 22, standard library only). Tables are generated at start-up.
 //
-// v3 key improvements over v2:
-// 1. Faster table build (~1.1s vs ~3.3s) & lower memory (~115MiB vs ~180MiB):
-//    - Allocation-free move table generation + cpMove1 (18-move corner perm table).
-//    - prTwFl indexed as (tw << 11) | fl without 35.8MiB descent/level masks; checked inline after twSl & flSl masks.
-// 2. Faster search1 & phase2:
-//    - Inline depth === 1 in search1 with NON_P2_MASK (eliminates depth === 0 calls and P2-ending branches).
-//    - Fast phase2 pre-check using cpMove1 + prCpMin[cp] before touching edges or permIndex.
-//    - Phase-2 per-call node cap + maxD2 cap during probe to prevent a single bad phase-1 leaf from burning a view's budget.
-// 3. Multi-stage deterministic search with cube-level budget reallocation & exact root-branch resumption:
-//    - Stage 0: quick probe across all 6 views per cube to tighten bestLen early.
-//    - Stage 1: baseline search across all cubes, early-stopping cubes at <= 14 moves (guaranteed 1000 pts since par >= 14).
-//    - Stage 2: deterministic reallocation of remaining global node pool to the cubes with the longest current solutions,
-//      resuming each view exactly at its interrupted (d1, rootMove) without repeating completed branches.
+// v4 key improvements over v3:
+// 1. Faster table build & lower RSS (~123 MiB vs ~134-143 MiB):
+//    - Top-level `const` TypedArrays for monomorphic V8 12.4 (Node 22) indexing.
+//    - prTwFl built via forward BFS (depths 0..5) + sequential backward scan with early break (depths 7+),
+//      cutting prTwFl build time dramatically and reducing temporary BFS queue from 17.9 MiB to 4.3 MiB.
+//    - Division-free bit-packed BFS queues for prTwSl, prCpSp, prUdSp with early exit when full.
+// 2. Exact 4-state L1-cache-resident depth===2 / depth===1 Phase-1 solver:
+//    - Only 4 (sl, fl, tw) states can reach (0,0,0) in 1 non-P2 move (R/R', F/F', L/L', B/B').
+//    - Using SL_TO_END_MASK[495] and SL_END_IDX[495] (2 KiB total, L1 resident), depth===2 eliminates
+//      all multi-MiB prTwFl / twistDescent / flipDescent lookups and prunes dead depth===3 children early.
+// 3. Shifted-H views (1-shift `x * c` and 2-shift `x2 * x1 * c`) + effective-d1 scheduling:
+//    - Standard Two-Phase misses short solutions ending in 1-2 non-P2 moves (where d1 >= 13 in all 6 views).
+//    - Pre-multiplying by canonical non-P2 suffixes explores disjoint cosets at much smaller d1 (10-11)
+//      with identical maxD2 and 10x-80x fewer nodes per coset, plus move simplification at the p2|suffix boundary.
+//    - Stage 1/2 remove the artificial maxD2Cap=11 cap (relying on P2_CALL_NODE_LIMIT=4,000 instead).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // ---------------------------------------------------------------- deterministic budgets
-// Note: depth===1 inlining means each search1 call corresponds to more work than v2's depth===0 counting.
-// Budgets are calibrated for ~14-16s local (1 CPU) -> ~3.5-4x safety margin under the 60s server limit.
 const PROBE_BUDGET_PER_VIEW = 15_000;
-const BASE_BUDGET_PER_VIEW = 400_000;
-const BOOST_BUDGET_PER_VIEW = 500_000;
-const GLOBAL_NODE_BUDGET = 100_000_000; // total recursive visits across all 10 cubes (all stages)
-const P2_CALL_NODE_LIMIT = 4_000;      // max search2 visits for a single phase-1 solution
-const PAR_FLOOR = 14;                  // scramble length is 16..18 => par is 14..16; <=14 is always 1000 pts
+const BASE_D11_BUDGET = 250_000;
+const SHIFT1_D10_BUDGET = 30_000;
+const BASE_D12_BUDGET = 500_000;
+const SHIFT1_D11_BUDGET = 220_000;
+const SHIFT2_D10_BUDGET = 50_000;
+const BOOST_BASE_BUDGET = 400_000;
+const GLOBAL_NODE_BUDGET = 90_000_000;  // calibrated to stay ~5-7% faster than v3 on Node 22 (<22.5s when v3=23.7s)
+const P2_CALL_NODE_LIMIT = 4_000;
+const PAR_FLOOR = 14;                   // scramble length 16..18 => par 14..16; <=14 is always 1000 pts
 
 // ---------------------------------------------------------------- cubie model
 const FACES = 'URFDLB';
@@ -197,15 +201,28 @@ const twistOf = (co) => { let t = 0; for (let i = 0; i < 7; i++) t = 3 * t + co[
 const flipOf = (eo) => { let t = 0; for (let i = 0; i < 11; i++) t = 2 * t + eo[i]; return t; };
 
 const NT = 2187, NF = 2048, NS = 495, NP = 40320;
-// ---------------------------------------------------------------- tables
+// ---------------------------------------------------------------- const tables
 const twMove = new Uint16Array(NT * 18), flMove = new Uint16Array(NF * 18), slMove = new Uint16Array(NS * 18);
 const P2M = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
+const NON_P2_MOVES = [3, 5, 6, 8, 12, 14, 15, 17]; // R, R', F, F', L, L', B, B'
 const cpMove1 = new Uint16Array(NP * 18);
 const cpMove2 = new Uint16Array(NP * 10), udMove2 = new Uint16Array(NP * 10), spMove2 = new Uint8Array(24 * 10);
 const twistDescent = new Uint32Array(NT * NS), twistLevel = new Uint32Array(NT * NS);
 const flipDescent = new Uint32Array(NF * NS), flipLevel = new Uint32Array(NF * NS);
 const prCpMin = new Uint8Array(NP).fill(255);
-let prTwSl, prFlSl, prTwFl, prCpSp, prUdSp;
+const prTwFl = new Uint8Array(NT * NF).fill(255);
+const prTwSl = new Uint8Array(NT * NS).fill(255);
+const prFlSl = new Uint8Array(NF * NS).fill(255);
+const prCpSp = new Uint8Array(NP * 24).fill(255);
+const prUdSp = new Uint8Array(NP * 24).fill(255);
+
+// Exact 4-state depth===1 lookup tables (L1-cache resident!)
+const SL_END_IDX = new Int8Array(NS).fill(-1);
+const SL_TO_END_MASK = new Int32Array(NS);
+const END_FL = new Uint16Array(4);
+const END_TW = new Uint16Array(4);
+const END_M_CW = new Int8Array([3, 6, 12, 15]);   // R, F, L, B
+const END_M_CCW = new Int8Array([5, 8, 14, 17]);  // R', F', L', B'
 
 function buildTables() {
   const co = new Uint8Array(8), co2 = new Uint8Array(8);
@@ -249,6 +266,23 @@ function buildTables() {
       slMove[base + m] = sliceIndex(ep2);
     }
   }
+
+  // Exact 4-state depth===1 tables (CW and CCW of each non-P2 face share the same (sl, fl, tw))
+  for (let idx = 0; idx < 4; idx++) {
+    const mCcw = END_M_CCW[idx];
+    SL_END_IDX[slMove[mCcw]] = idx;
+    END_FL[idx] = flMove[mCcw];
+    END_TW[idx] = twMove[mCcw];
+  }
+  for (let s = 0; s < NS; s++) {
+    let mask = 0;
+    const base = s * 18;
+    for (let m = 0; m < 18; m++) {
+      if (SL_END_IDX[slMove[base + m]] >= 0) mask |= 1 << m;
+    }
+    SL_TO_END_MASK[s] = mask;
+  }
+
   const pA = new Uint8Array(8), pB = new Uint8Array(8);
   for (let p = 0; p < NP; p++) {
     permDecode(p, 8, pA);
@@ -276,81 +310,114 @@ function buildTables() {
     }
   }
 
-  // BFS pruning tables
-  const queue = new Int32Array(NT * NF);
+  // Shared BFS queue (NT*NS = 1,082,565 ints = 4.13 MiB)
+  const queue = new Int32Array(NT * NS);
 
-  // 1. prTwFl indexed as (tw << 11) | fl (no bitmasks -> fast build & -35.8 MiB RAM)
-  prTwFl = new Uint8Array(NT * NF).fill(255);
+  // 1. prTwFl: forward BFS for depths 0..5 (~410k states), then sequential backward scan for 7+
+  const twFlSize = NT * NF;
   prTwFl[0] = 0; queue[0] = 0;
   let head = 0, tail = 1;
   while (head < tail) {
     const idx = queue[head++];
-    const fl = idx & 2047, tw = idx >>> 11;
     const d = prTwFl[idx] + 1;
+    const fl = idx & 2047, tw = idx >>> 11;
     const flBase = fl * 18, twBase = tw * 18;
     for (let m = 0; m < 18; m++) {
       const ni = (twMove[twBase + m] << 11) | flMove[flBase + m];
-      if (prTwFl[ni] === 255) { prTwFl[ni] = d; queue[tail++] = ni; }
+      if (prTwFl[ni] === 255) {
+        prTwFl[ni] = d;
+        if (d < 6) queue[tail++] = ni;
+      }
     }
   }
-
-  function bfsTable(nA, nB, nm, mvA, mvB, descent = null, level = null) {
-    const size = nA * nB, t = new Uint8Array(size).fill(255);
-    t[0] = 0; queue[0] = 0; head = 0; tail = 1;
-    while (head < tail) {
-      const idx = queue[head++];
-      const a = idx % nA, b = (idx - a) / nA;
-      const d = t[idx] + 1, dm1 = d - 1;
-      const aBase = a * nm, bBase = b * nm;
-      let closer = 0, noFarther = 0;
-      for (let m = 0; m < nm; m++) {
-        const ni = mvB[bBase + m] * nA + mvA[aBase + m];
-        const previous = t[ni];
-        if (previous === 255) { t[ni] = d; queue[tail++] = ni; }
-        else if (descent !== null && previous < d) {
-          noFarther |= 1 << m;
-          if (previous < dm1) closer |= 1 << m;
+  let done = 0;
+  for (let i = 0; i < twFlSize; i++) if (prTwFl[i] !== 255) done++;
+  const twNextShift = new Int32Array(18);
+  for (let d = 7; done < twFlSize; d++) {
+    const prev = d - 1;
+    for (let tw = 0; tw < NT; tw++) {
+      const twBase = tw * 18, twShift = tw << 11;
+      for (let m = 0; m < 18; m++) twNextShift[m] = twMove[twBase + m] << 11;
+      for (let fl = 0; fl < NF; fl++) {
+        const idx = twShift | fl;
+        if (prTwFl[idx] !== 255) continue;
+        const flBase = fl * 18;
+        for (let m = 0; m < 18; m++) {
+          if (prTwFl[twNextShift[m] | flMove[flBase + m]] === prev) {
+            prTwFl[idx] = d;
+            done++;
+            break;
+          }
         }
       }
-      if (descent !== null) {
-        descent[idx] = closer;
-        level[idx] = noFarther;
-      }
     }
-    return t;
   }
 
-  function bfsTablePow2(nA, shiftA, nB, nm, mvA, mvB, descent = null, level = null) {
-    const maskA = nA - 1;
-    const size = nA * nB, t = new Uint8Array(size).fill(255);
+  // 2. prTwSl + descent/level masks (bit-packed queue, zero division)
+  prTwSl[0] = 0; queue[0] = 0; head = 0; tail = 1;
+  while (head < tail) {
+    const packed = queue[head++];
+    const tw = packed & 4095, sl = packed >>> 12;
+    const idx = sl * NT + tw;
+    const d = prTwSl[idx] + 1, dm1 = d - 1;
+    const twBase = tw * 18, slBase = sl * 18;
+    let closer = 0, noFarther = 0;
+    for (let m = 0; m < 18; m++) {
+      const ntw = twMove[twBase + m], nsl = slMove[slBase + m];
+      const ni = nsl * NT + ntw;
+      const previous = prTwSl[ni];
+      if (previous === 255) { prTwSl[ni] = d; queue[tail++] = (nsl << 12) | ntw; }
+      else if (previous < d) {
+        noFarther |= 1 << m;
+        if (previous < dm1) closer |= 1 << m;
+      }
+    }
+    twistDescent[idx] = closer;
+    twistLevel[idx] = noFarther;
+  }
+
+  // 3. prFlSl + descent/level masks
+  prFlSl[0] = 0; queue[0] = 0; head = 0; tail = 1;
+  while (head < tail) {
+    const idx = queue[head++];
+    const fl = idx & 2047, sl = idx >>> 11;
+    const d = prFlSl[idx] + 1, dm1 = d - 1;
+    const flBase = fl * 18, slBase = sl * 18;
+    let closer = 0, noFarther = 0;
+    for (let m = 0; m < 18; m++) {
+      const ni = (slMove[slBase + m] << 11) | flMove[flBase + m];
+      const previous = prFlSl[ni];
+      if (previous === 255) { prFlSl[ni] = d; queue[tail++] = ni; }
+      else if (previous < d) {
+        noFarther |= 1 << m;
+        if (previous < dm1) closer |= 1 << m;
+      }
+    }
+    flipDescent[idx] = closer;
+    flipLevel[idx] = noFarther;
+  }
+
+  // 4. prCpSp, prUdSp (bit-packed queue, early stop when full)
+  function bfsP2(t, mvP) {
+    const size = NP * 24;
     t[0] = 0; queue[0] = 0; head = 0; tail = 1;
-    while (head < tail) {
-      const idx = queue[head++];
-      const a = idx & maskA, b = idx >>> shiftA;
-      const d = t[idx] + 1, dm1 = d - 1;
-      const aBase = a * nm, bBase = b * nm;
-      let closer = 0, noFarther = 0;
-      for (let m = 0; m < nm; m++) {
-        const ni = (mvB[bBase + m] << shiftA) | mvA[aBase + m];
-        const previous = t[ni];
-        if (previous === 255) { t[ni] = d; queue[tail++] = ni; }
-        else if (descent !== null && previous < d) {
-          noFarther |= 1 << m;
-          if (previous < dm1) closer |= 1 << m;
+    while (head < tail && tail < size) {
+      const packed = queue[head++];
+      const p = packed & 65535, sp = packed >>> 16;
+      const d = t[sp * NP + p] + 1;
+      const pBase = p * 10, spBase = sp * 10;
+      for (let m = 0; m < 10; m++) {
+        const np = mvP[pBase + m], nsp = spMove2[spBase + m];
+        const ni = nsp * NP + np;
+        if (t[ni] === 255) {
+          t[ni] = d;
+          queue[tail++] = (nsp << 16) | np;
         }
       }
-      if (descent !== null) {
-        descent[idx] = closer;
-        level[idx] = noFarther;
-      }
     }
-    return t;
   }
-
-  prTwSl = bfsTable(NT, NS, 18, twMove, slMove, twistDescent, twistLevel);
-  prFlSl = bfsTablePow2(NF, 11, NS, 18, flMove, slMove, flipDescent, flipLevel);
-  prCpSp = bfsTable(NP, 24, 10, cpMove2, spMove2);
-  prUdSp = bfsTable(NP, 24, 10, udMove2, spMove2);
+  bfsP2(prCpSp, cpMove2);
+  bfsP2(prUdSp, udMove2);
 
   for (let sp = 0; sp < 24; sp++) {
     const base = sp * NP;
@@ -367,7 +434,7 @@ let p2Nodes = 0, p2Aborted = false;
 let bestLen = 99, bestSol = null;
 const path1 = new Int8Array(40), path2 = new Int8Array(40);
 let S_ep = null, S_cp0 = 0;
-let d1Cur = 0, maxD2Cap = 99;
+let d1Cur = 0, maxD2Cap = 99, extraLen = 0;
 const FACE_OF = new Int8Array(18); for (let m = 0; m < 18; m++) FACE_OF[m] = (m / 3) | 0;
 const ALLOW = [];
 for (let pf = -1; pf < 6; pf++) {
@@ -375,10 +442,8 @@ for (let pf = -1; pf < 6; pf++) {
   for (let m = 0; m < 18; m++) { const f = FACE_OF[m]; if (f !== pf && f + 3 !== pf) l.push(m); }
   ALLOW.push(Int8Array.from(l));
 }
-const ALLOW_MASK = ALLOW.map((moves) => moves.reduce((mask, m) => mask | (1 << m), 0));
-const P2IDX = new Int8Array(18).fill(-1); P2M.forEach((m, k) => { P2IDX[m] = k; });
-const P2FACE = P2M.map((m) => (m / 3) | 0);
-const NON_P2_MASK = (() => { let mask = 0; for (let m = 0; m < 18; m++) if (P2IDX[m] < 0) mask |= 1 << m; return mask; })();
+const ALLOW_MASK = Int32Array.from(ALLOW.map((moves) => moves.reduce((mask, m) => mask | (1 << m), 0)));
+const P2FACE = Int8Array.from(P2M.map((m) => (m / 3) | 0));
 const P2ALLOW = ALLOW.map((moves) => Int8Array.from(
   P2M.flatMap((m, k) => moves.includes(m) ? [k] : []),
 ));
@@ -407,7 +472,6 @@ function search2(cp, ud, sp, depth, pf) {
 
 const edgeScratch = [new Uint8Array(12), new Uint8Array(12)];
 function phase2(maxD2) {
-  // Fast corner-only check using cpMove1 + prCpMin before touching edges
   let cp = S_cp0;
   for (let i = 0; i < d1Cur; i++) cp = cpMove1[cp * 18 + path1[i]];
   if (prCpMin[cp] > maxD2) return;
@@ -439,7 +503,7 @@ function phase2(maxD2) {
       const sol = new Array(total);
       for (let i = 0; i < d1Cur; i++) sol[i] = path1[i];
       for (let i = 0; i < d2; i++) sol[d1Cur + i] = path2[i];
-      bestLen = total; bestSol = sol;
+      bestLen = total + extraLen; bestSol = sol;
       return;
     }
     if (aborted || p2Aborted) return;
@@ -449,22 +513,51 @@ function phase2(maxD2) {
 function search1(tw, fl, sl, depth, pf) {
   if (nodes === nodeLimit) { aborted = true; return; }
   nodes++;
-  if (depth === 1) {
-    // Final phase-1 move must be a non-P2 move reaching (tw=0, fl=0, sl=0)
-    const twIndex = sl * NT + tw, flIndex = (sl << 11) | fl;
-    if (prTwSl[twIndex] !== 1 || prFlSl[flIndex] !== 1) return;
-    let moves = ALLOW_MASK[pf + 1] & NON_P2_MASK & twistDescent[twIndex] & flipDescent[flIndex];
-    const pos = d1Cur - 1;
+  if (depth === 2) {
+    let moves = ALLOW_MASK[pf + 1] & SL_TO_END_MASK[sl];
+    if (moves === 0) return;
+    const twBase = tw * 18, flBase = fl * 18, slBase = sl * 18;
+    const pos = d1Cur - 2, pos1 = d1Cur - 1;
     while (moves !== 0) {
       const m = 31 - Math.clz32(moves & -moves);
       moves &= moves - 1;
-      let maxD2 = bestLen - 1 - d1Cur;
+      const endIdx = SL_END_IDX[slMove[slBase + m]];
+      if (flMove[flBase + m] !== END_FL[endIdx]) continue;
+      if (twMove[twBase + m] !== END_TW[endIdx]) continue;
+      const mCw = END_M_CW[endIdx];
+      if ((ALLOW_MASK[FACE_OF[m] + 1] & (1 << mCw)) === 0) continue;
+      path1[pos] = m;
+      let maxD2 = bestLen - 1 - extraLen - d1Cur;
       if (maxD2 < 0) return;
       if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
-      path1[pos] = m;
+      path1[pos1] = mCw;
+      phase2(maxD2);
+      if (aborted) return;
+      maxD2 = bestLen - 1 - extraLen - d1Cur;
+      if (maxD2 < 0) return;
+      if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
+      path1[pos1] = END_M_CCW[endIdx];
       phase2(maxD2);
       if (aborted) return;
     }
+    return;
+  }
+  if (depth === 1) {
+    const endIdx = SL_END_IDX[sl];
+    if (endIdx < 0 || fl !== END_FL[endIdx] || tw !== END_TW[endIdx]) return;
+    const mCw = END_M_CW[endIdx];
+    if ((ALLOW_MASK[pf + 1] & (1 << mCw)) === 0) return;
+    let maxD2 = bestLen - 1 - extraLen - d1Cur;
+    if (maxD2 < 0) return;
+    if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
+    path1[d1Cur - 1] = mCw;
+    phase2(maxD2);
+    if (aborted) return;
+    maxD2 = bestLen - 1 - extraLen - d1Cur;
+    if (maxD2 < 0) return;
+    if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
+    path1[d1Cur - 1] = END_M_CCW[endIdx];
+    phase2(maxD2);
     return;
   }
 
@@ -479,36 +572,33 @@ function search1(tw, fl, sl, depth, pf) {
 
   const twBase = tw * 18, slBase = sl * 18, flBase = fl * 18;
   const remaining = depth - 1, pos = d1Cur - depth;
-  if (depth === 2) {
-    // At depth === 2, twSlack/flSlack already guarantee prTwSl <= 1 and prFlSl <= 1 for every move in `moves`.
-    // When nsl !== 0, both distances are strictly 1, so we skip both pruning lookups and depth===1 recursion.
-    const pos1 = d1Cur - 1;
-    while (moves !== 0) {
-      const m = 31 - Math.clz32(moves & -moves);
-      moves &= moves - 1;
-      const ntw = twMove[twBase + m], nfl = flMove[flBase + m];
-      if (prTwFl[(ntw << 11) | nfl] > 1) continue;
-      const nsl = slMove[slBase + m];
-      if (nodes === nodeLimit) { aborted = true; return; }
-      nodes++;
-      if (nsl === 0) continue;
-      let m1s = ALLOW_MASK[FACE_OF[m] + 1] & NON_P2_MASK & twistDescent[nsl * NT + ntw] & flipDescent[(nsl << 11) | nfl];
-      if (m1s === 0) continue;
-      path1[pos] = m;
-      while (m1s !== 0) {
-        const m1 = 31 - Math.clz32(m1s & -m1s);
-        m1s &= m1s - 1;
-        let maxD2 = bestLen - 1 - d1Cur;
-        if (maxD2 < 0) return;
-        if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
-        path1[pos1] = m1;
-        phase2(maxD2);
+  if (depth === 3) {
+    if (prTwFl[(tw << 11) | fl] <= 1) {
+      while (moves !== 0) {
+        const m = 31 - Math.clz32(moves & -moves);
+        moves &= moves - 1;
+        const nsl = slMove[slBase + m];
+        if (SL_TO_END_MASK[nsl] === 0) continue;
+        path1[pos] = m;
+        search1(twMove[twBase + m], flMove[flBase + m], nsl, 2, FACE_OF[m]);
+        if (aborted) return;
+      }
+    } else {
+      while (moves !== 0) {
+        const m = 31 - Math.clz32(moves & -moves);
+        moves &= moves - 1;
+        const nsl = slMove[slBase + m];
+        if (SL_TO_END_MASK[nsl] === 0) continue;
+        const ntw = twMove[twBase + m], nfl = flMove[flBase + m];
+        if (prTwFl[(ntw << 11) | nfl] > 2) continue;
+        path1[pos] = m;
+        search1(ntw, nfl, nsl, 2, FACE_OF[m]);
         if (aborted) return;
       }
     }
     return;
   }
-  // If prTwFl has >= 2 moves of slack, no single move can exceed remaining
+
   if (prTwFl[(tw << 11) | fl] <= depth - 2) {
     while (moves !== 0) {
       const m = 31 - Math.clz32(moves & -moves);
@@ -539,11 +629,75 @@ function isSolved(c) {
   return true;
 }
 
-// Build the 6 views for a cube once so multi-stage passes don't re-conjugate
+function simplifyMoves(seq) {
+  const out = seq.slice();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i + 1 < out.length; i++) {
+      const f1 = FACE_OF[out[i]], f2 = FACE_OF[out[i + 1]];
+      if (f1 === f2) {
+        const sum = ((out[i] % 3) + 1 + (out[i + 1] % 3) + 1) % 4;
+        if (sum === 0) out.splice(i, 2);
+        else out.splice(i, 2, f1 * 3 + (sum - 1));
+        changed = true;
+        break;
+      }
+      if (f1 > f2 && f1 - f2 === 3) {
+        const tmp = out[i]; out[i] = out[i + 1]; out[i + 1] = tmp;
+        changed = true;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function makeView(c, inverse, back, postMoves) {
+  const tw = twistOf(c.co), fl = flipOf(c.eo), sl = sliceIndex(c.ep);
+  const lb = Math.max(prTwSl[sl * NT + tw], prFlSl[sl * NF + fl], prTwFl[(tw << 11) | fl]);
+  return {
+    ep: Uint8Array.from(c.ep),
+    cp0: permIndex8(c.cp),
+    tw, fl, sl, lb,
+    inverse, back,
+    postMoves,
+    resumeD1: lb,
+    resumeM0: 0,
+    resumeM1: 0,
+  };
+}
+
+// Canonical 2-move suffixes (x2, x1) for solutions ending in ... p2 x2 x1:
+// x2 in NON_P2; x1 in NON_P2 (non-canceling, canonical opposite order) or H (not same/opposite face of x2).
+const SHIFT2_PAIRS = [];
+{
+  const nn = [], nh = [];
+  for (let j = 0; j < NON_P2_MOVES.length; j++) {
+    const x2 = NON_P2_MOVES[j], f2 = (x2 / 3) | 0;
+    for (let i = 0; i < NON_P2_MOVES.length; i++) {
+      const x1 = NON_P2_MOVES[i], f1 = (x1 / 3) | 0;
+      if (f2 === f1 || f2 - f1 === 3) continue;
+      nn.push([x2, x1]);
+    }
+    for (let i = 0; i < P2M.length; i++) {
+      const x1 = P2M[i], f1 = (x1 / 3) | 0;
+      if (f2 === f1 || Math.abs(f2 - f1) === 3) continue;
+      nh.push([x2, x1]);
+    }
+  }
+  const maxLen = Math.max(nn.length, nh.length);
+  for (let k = 0; k < maxLen; k++) {
+    if (k < nn.length) SHIFT2_PAIRS.push(nn[k]);
+    if (k < nh.length) SHIFT2_PAIRS.push(nh[k]);
+  }
+}
+
 function prepareCube(id, str, original) {
-  if (!original) return { id, original: null, bestLen: 0, finalSol: null, done: true, views: [] };
-  if (isSolved(original)) return { id, original, bestLen: 0, finalSol: [], done: true, views: [] };
+  if (!original) return { id, original: null, bestLen: 0, finalSol: null, done: true, views: [], shift1: [], baseCubes: [] };
+  if (isSolved(original)) return { id, original, bestLen: 0, finalSol: [], done: true, views: [], shift1: [], baseCubes: [] };
   const views = [];
+  const baseCubes = [];
   let rotated = str;
   let faceMap = [0, 1, 2, 3, 4, 5];
   for (let r = 0; r < 3; r++) {
@@ -552,18 +706,8 @@ function prepareCube(id, str, original) {
     for (let f = 0; f < 6; f++) back[faceMap[f]] = f;
     for (const inverse of [false, true]) {
       const c = inverse ? inv(cube) : cube;
-      const tw = twistOf(c.co), fl = flipOf(c.eo), sl = sliceIndex(c.ep);
-      const lb = Math.max(prTwSl[sl * NT + tw], prFlSl[sl * NF + fl], prTwFl[(tw << 11) | fl]);
-      views.push({
-        ep: Uint8Array.from(c.ep),
-        cp0: permIndex8(c.cp),
-        tw, fl, sl, lb,
-        inverse, back,
-        // Exact resumption state for main/boost passes (2-move prefix (m0, m1))
-        resumeD1: lb,
-        resumeM0: 0,
-        resumeM1: 0,
-      });
+      views.push(makeView(c, inverse, back, []));
+      baseCubes.push({ c, inverse, back });
     }
     if (r < 2) {
       const { str: next, faceTo } = conjFacelets(rotated, ROT_URF_TO);
@@ -571,12 +715,38 @@ function prepareCube(id, str, original) {
       faceMap = faceMap.map((f) => faceTo[f]);
     }
   }
-  return { id, original, bestLen: 30, finalSol: null, done: false, views, boosts: 0 };
+  // Round-robin 1-shift views across all 6 base views
+  const shift1 = [];
+  for (let xi = 0; xi < NON_P2_MOVES.length; xi++) {
+    const x = NON_P2_MOVES[xi];
+    for (let vi = 0; vi < baseCubes.length; vi++) {
+      const { c, inverse, back } = baseCubes[vi];
+      shift1.push(makeView(mul(MV[x], c), inverse, back, [x]));
+    }
+  }
+  return {
+    id, original, bestLen: 30, finalSol: null, done: false,
+    views, shift1, baseCubes,
+    shift2: null,
+    boosts: 0, baseD12Done: false, shift1Idx: 0, shift2Idx: 0, zs: 0,
+  };
 }
 
-// Run one view with a node budget, updating cubeState.bestLen/finalSol.
-// Returns actual nodes consumed.
-function runView(cubeState, view, budget, d2Cap, allowResume) {
+function ensureShift2(cubeState) {
+  if (cubeState.shift2 !== null) return;
+  const s2 = [];
+  for (let pi = 0; pi < SHIFT2_PAIRS.length; pi++) {
+    const [x2, x1] = SHIFT2_PAIRS[pi];
+    const m21 = mul(MV[x2], MV[x1]);
+    for (let vi = 0; vi < cubeState.baseCubes.length; vi++) {
+      const { c, inverse, back } = cubeState.baseCubes[vi];
+      s2.push(makeView(mul(m21, c), inverse, back, [x2, x1]));
+    }
+  }
+  cubeState.shift2 = s2;
+}
+
+function runView(cubeState, view, budget, d2Cap, allowResume, maxD1Limit = 19) {
   if (budget <= 0 || cubeState.done) return 0;
   S_ep = view.ep;
   S_cp0 = view.cp0;
@@ -586,17 +756,18 @@ function runView(cubeState, view, budget, d2Cap, allowResume) {
   nodeLimit = budget;
   aborted = false;
   maxD2Cap = d2Cap;
+  extraLen = view.postMoves.length;
 
   const { tw, fl, sl, lb } = view;
   const startD1 = allowResume ? view.resumeD1 : lb;
 
-  for (let d1 = startD1; d1 < 20 && d1 < bestLen; d1++) {
+  for (let d1 = startD1; d1 <= maxD1Limit && d1 + extraLen < bestLen; d1++) {
     d1Cur = d1;
     if (d1 === 0) {
       if (tw === 0 && fl === 0 && sl === 0) {
-        let maxD2 = bestLen - 1;
+        let maxD2 = bestLen - 1 - extraLen;
         if (bestLen < 30 && maxD2 > maxD2Cap) maxD2 = maxD2Cap;
-        phase2(maxD2);
+        if (maxD2 >= 0) phase2(maxD2);
       }
       if (!aborted && allowResume) { view.resumeD1 = 1; view.resumeM0 = 0; view.resumeM1 = 0; }
       if (aborted) break;
@@ -609,8 +780,7 @@ function runView(cubeState, view, budget, d2Cap, allowResume) {
       continue;
     }
 
-    // 2-move prefix loop (m0, m1) so resume jumps cleanly past completed subtrees even at d1=13..14
-    const twIndex = sl * NT + tw, flIndex = sl * NF + fl;
+    const twIndex = sl * NT + tw, flIndex = (sl << 11) | fl;
     const twSlack = d1 - prTwSl[twIndex], flSlack = d1 - prFlSl[flIndex];
     let moves0 = ALLOW_MASK[0];
     if (twSlack === 0) moves0 &= twistDescent[twIndex];
@@ -630,7 +800,7 @@ function runView(cubeState, view, budget, d2Cap, allowResume) {
       const sl1 = slMove[slBase + m0];
       path1[0] = m0;
 
-      const twIdx1 = sl1 * NT + tw1, flIdx1 = sl1 * NF + fl1;
+      const twIdx1 = sl1 * NT + tw1, flIdx1 = (sl1 << 11) | fl1;
       const twS1 = rem1 - prTwSl[twIdx1], flS1 = rem1 - prFlSl[flIdx1];
       let moves1 = ALLOW_MASK[FACE_OF[m0] + 1];
       if (twS1 === 0) moves1 &= twistDescent[twIdx1];
@@ -652,9 +822,9 @@ function runView(cubeState, view, budget, d2Cap, allowResume) {
           completedAll = false;
           break;
         }
-        if (d1 >= bestLen) { completedAll = false; break; }
+        if (d1 + extraLen >= bestLen) { completedAll = false; break; }
       }
-      if (aborted || d1 >= bestLen) { completedAll = false; break; }
+      if (aborted || d1 + extraLen >= bestLen) { completedAll = false; break; }
     }
     if (aborted) break;
     if (completedAll && allowResume) {
@@ -665,12 +835,14 @@ function runView(cubeState, view, budget, d2Cap, allowResume) {
   }
 
   if (bestSol !== null) {
-    const seq = view.inverse ? bestSol.slice().reverse().map(invMove) : bestSol;
+    const raw = view.postMoves.length > 0 ? bestSol.concat(view.postMoves) : bestSol;
+    const simplified = simplifyMoves(raw);
+    const seq = view.inverse ? simplified.slice().reverse().map(invMove) : simplified;
     const candidate = seq.map((m) => view.back[FACE_OF[m]] * 3 + (m % 3));
-    if (isSolved(applySeq(cubeState.original, candidate))) {
-      cubeState.bestLen = bestLen;
+    if (candidate.length < cubeState.bestLen && isSolved(applySeq(cubeState.original, candidate))) {
+      cubeState.bestLen = candidate.length;
       cubeState.finalSol = candidate;
-      if (bestLen <= PAR_FLOOR) cubeState.done = true;
+      if (candidate.length <= PAR_FLOOR) cubeState.done = true;
     }
   }
   return nodes;
@@ -690,7 +862,7 @@ function main() {
 
   let remainingGlobal = GLOBAL_NODE_BUDGET;
 
-  // Stage 0: Quick probe on all 6 views of every cube to get a tight bestLen early
+  // Stage 0: Quick probe on all 6 base views
   for (const c of cubes) {
     if (c.done) continue;
     for (const v of c.views) {
@@ -700,17 +872,27 @@ function main() {
     }
   }
 
-  // Stage 1: Baseline search across all cubes (exact resumption enabled)
+  // Stage 1a: Base views through d1 <= 11
   for (const c of cubes) {
     if (c.done) continue;
     for (const v of c.views) {
       if (c.done || remainingGlobal <= 0) break;
-      const b = Math.min(BASE_BUDGET_PER_VIEW, remainingGlobal);
-      remainingGlobal -= runView(c, v, b, 11, true);
+      const b = Math.min(BASE_D11_BUDGET, remainingGlobal);
+      remainingGlobal -= runView(c, v, b, 14, true, 11);
     }
   }
 
-  // Stage 2: Reallocate remaining global budget to cubes with the highest priority (bestLen - boosts)
+  // Stage 1b: All 48 1-shift views through d1 <= 10 (effectiveD1 <= 11)
+  for (const c of cubes) {
+    if (c.done) continue;
+    for (const v of c.shift1) {
+      if (c.done || remainingGlobal <= 0) break;
+      const b = Math.min(SHIFT1_D10_BUDGET, remainingGlobal);
+      remainingGlobal -= runView(c, v, b, 14, true, 10);
+    }
+  }
+
+  // Stage 2: Priority reallocation across base d1=12, 1-shift d1=11, and 2-shift d1=10
   while (remainingGlobal > 0) {
     let target = null, bestPrio = -1e9;
     for (const c of cubes) {
@@ -724,14 +906,72 @@ function main() {
     if (target === null) break;
     target.boosts++;
     let spent = 0;
-    for (const v of target.views) {
-      if (target.done || remainingGlobal <= 0) break;
-      const b = Math.min(BOOST_BUDGET_PER_VIEW, remainingGlobal);
-      const used = runView(target, v, b, 11, true);
-      remainingGlobal -= used;
-      spent += used;
+
+    if (!target.baseD12Done) {
+      for (const v of target.views) {
+        if (target.done || remainingGlobal <= 0) break;
+        const b = Math.min(BASE_D12_BUDGET, remainingGlobal);
+        const used = runView(target, v, b, 14, true, 12);
+        remainingGlobal -= used;
+        spent += used;
+      }
+      target.baseD12Done = true;
+    } else {
+      const wantShift2 = (target.boosts & 1) === 1;
+      const hasShift1 = target.shift1Idx < target.shift1.length;
+      if (wantShift2 || !hasShift1) {
+        ensureShift2(target);
+        if (target.shift2Idx < target.shift2.length) {
+          const end = Math.min(target.shift2Idx + 96, target.shift2.length);
+          for (let i = target.shift2Idx; i < end; i++) {
+            if (target.done || remainingGlobal <= 0) break;
+            const b = Math.min(SHIFT2_D10_BUDGET, remainingGlobal);
+            const used = runView(target, target.shift2[i], b, 14, true, 10);
+            remainingGlobal -= used;
+            spent += used;
+          }
+          target.shift2Idx = end;
+        } else if (hasShift1) {
+          const end = Math.min(target.shift1Idx + 12, target.shift1.length);
+          for (let i = target.shift1Idx; i < end; i++) {
+            if (target.done || remainingGlobal <= 0) break;
+            const b = Math.min(SHIFT1_D11_BUDGET, remainingGlobal);
+            const used = runView(target, target.shift1[i], b, 14, true, 11);
+            remainingGlobal -= used;
+            spent += used;
+          }
+          target.shift1Idx = end;
+        } else {
+          for (const v of target.views) {
+            if (target.done || remainingGlobal <= 0) break;
+            const b = Math.min(BOOST_BASE_BUDGET, remainingGlobal);
+            const used = runView(target, v, b, 14, true, 19);
+            remainingGlobal -= used;
+            spent += used;
+          }
+        }
+      } else {
+        const end = Math.min(target.shift1Idx + 12, target.shift1.length);
+        for (let i = target.shift1Idx; i < end; i++) {
+          if (target.done || remainingGlobal <= 0) break;
+          const b = Math.min(SHIFT1_D11_BUDGET, remainingGlobal);
+          const used = runView(target, target.shift1[i], b, 14, true, 11);
+          remainingGlobal -= used;
+          spent += used;
+        }
+        target.shift1Idx = end;
+      }
     }
-    if (spent === 0) break;
+    if (spent === 0) {
+      // v5 fix: a cube whose scheduled views are exhausted must not end
+      // Stage 2 for everyone. Retire only this cube after repeated
+      // zero-spend visits (its remaining stages get their chances first,
+      // since picks alternate stages); other cubes keep the budget.
+      target.zs++;
+      if (target.zs >= 4) target.done = true;
+    } else {
+      target.zs = 0;
+    }
   }
 
   for (const c of cubes) {
